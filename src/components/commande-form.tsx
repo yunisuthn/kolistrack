@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
+import type Decimal from "decimal.js";
 import { Calculator, Plus, RotateCcw, Trash2, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { enregistrerCommande } from "@/app/(app)/commandes/actions";
@@ -18,8 +19,10 @@ import {
   calculerCommande,
   calculerFraisApp,
   estimerFraisTransitaire,
+  groupesColis,
   montantArticlesCny,
   reglagesVenteArticle,
+  type BaseRepartition,
   type CoutArticle,
   type DestinationCode,
   type DeviseCode,
@@ -49,7 +52,25 @@ const nouvelArticle = (options: OptionsFormulaire): ArticleForm => ({
   clientId: "",
   tauxVenteCnyMga: options.tauxVenteDefaut,
   gainMinimumMga: options.gainMinimumDefaut,
+  fraisTransitaire: "",
 });
+
+const colisVide = (codeSuivi: string): ColisForm => ({
+  codeSuivi,
+  poidsKg: "",
+  fraisEstime: "",
+  fraisReel: "",
+  regroupeAvec: "",
+});
+
+const FRAIS_PROPRES = "__propres";
+
+const BASE_LABELS: Record<BaseRepartition, string> = {
+  FRAIS_ARTICLES: "Réparti entre ses articles selon le frais transitaire de chacun.",
+  VALEUR:
+    "Réparti entre ses articles au prorata du prix (saisissez le frais transitaire de chaque article pour le répartir selon eux).",
+  QUANTITE: "Réparti entre ses articles selon la quantité.",
+};
 
 type Props = {
   options: OptionsFormulaire;
@@ -112,8 +133,15 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
   // Un colis par code de suivi des articles ; ses frais sont gardés par code
   const codeArticle = (a: ArticleForm) => normaliserCodeSuivi(a.codeSuivi);
   const colisAffiches: ColisForm[] = [...new Set(articlesRemplis.map(codeArticle).filter(Boolean))].map(
-    (code) => v.colis.find((x) => x.codeSuivi === code) ?? { codeSuivi: code, poidsKg: "", fraisEstime: "", fraisReel: "" },
+    (code) => v.colis.find((x) => x.codeSuivi === code) ?? colisVide(code),
   );
+  // Colis qui portent des frais, avec les codes regroupés avec eux ; un regroupement devenu invalide est ignoré
+  const groupes = groupesColis(colisAffiches);
+  const groupeDe = (code: string) => groupes.find((g) => g.codes.includes(code))!;
+  const articlesDesCodes = (codes: string[]) => articlesRemplis.filter((a) => codes.includes(codeArticle(a)));
+  // Aide d'un champ « Frais estimés » : le montant retenu à défaut de saisie, d'après les frais des articles
+  const aideFraisArticles = (fraisArticles: Decimal | null) =>
+    fraisArticles ? `Vide = frais des articles : ${formatDevise(fraisArticles, v.deviseTransitaire)}` : undefined;
   const nbHorsColis = articlesRemplis.filter((a) => a.statut !== "ANNULEE" && !codeArticle(a)).length;
 
   const calcul = calculerCommande(
@@ -158,8 +186,25 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
       ...prev,
       colis: prev.colis.some((x) => x.codeSuivi === code)
         ? prev.colis.map((x) => (x.codeSuivi === code ? { ...x, [champ]: valeur } : x))
-        : [...prev.colis, { codeSuivi: code, poidsKg: "", fraisEstime: "", fraisReel: "", [champ]: valeur }],
+        : [...prev.colis, { ...colisVide(code), [champ]: valeur }],
     }));
+  }
+
+  /** Regroupe un colis avec un autre (vide : frais propres) ; ceux qui étaient regroupés avec lui suivent. */
+  function regrouper(code: string, cible: string) {
+    setV((prev) => {
+      const colis = colisAffiches.map((x) => prev.colis.find((y) => y.codeSuivi === x.codeSuivi) ?? x);
+      return {
+        ...prev,
+        colis: colis.map((x) =>
+          x.codeSuivi === code
+            ? { ...x, regroupeAvec: cible }
+            : cible && x.regroupeAvec === code
+              ? { ...x, regroupeAvec: cible }
+              : x,
+        ),
+      };
+    });
   }
 
   function choisirTransitaire(id: string) {
@@ -197,6 +242,7 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
       clientId: a.clientId,
       tauxVenteCnyMga: a.tauxVenteCnyMga,
       gainMinimumMga: a.gainMinimumMga,
+      fraisTransitaire: a.fraisTransitaire,
     }));
     startTransition(async () => {
       const res = await enregistrerCommande(initial?.id ?? null, {
@@ -206,7 +252,11 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
         fraisLivraisonCny: v.fraisLivraisonCny || "0",
         statut: initial ? undefined : statutInitial,
         articles,
-        colis: colisAffiches,
+        // Regroupement effectif : celui devenu invalide (colis retiré, chaîne) est abandonné
+        colis: colisAffiches.map((x) => ({
+          ...x,
+          regroupeAvec: groupeDe(x.codeSuivi).principal.codeSuivi === x.codeSuivi ? "" : x.regroupeAvec,
+        })),
       });
       if (res.ok && res.data) {
         toast.success(initial ? "Commande mise à jour" : "Commande créée");
@@ -307,7 +357,7 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
                     <Trash2 />
                   </Button>
                 </div>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <Champ label="Qté" htmlFor={`a-qte-${i}`} erreur={erreurArticle(i, "quantite")}>
                     <Input
                       id={`a-qte-${i}`}
@@ -323,6 +373,19 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
                       placeholder="0,00"
                       value={a.prixUnitaireCny}
                       onChange={(e) => majArticle(i, "prixUnitaireCny", e.target.value)}
+                    />
+                  </Champ>
+                  <Champ
+                    label={`Frais transitaire (${v.deviseTransitaire})`}
+                    htmlFor={`a-transit-${i}`}
+                    erreur={erreurArticle(i, "fraisTransitaire")}
+                  >
+                    <Input
+                      id={`a-transit-${i}`}
+                      inputMode="decimal"
+                      placeholder="Facultatif"
+                      value={a.fraisTransitaire}
+                      onChange={(e) => majArticle(i, "fraisTransitaire", e.target.value)}
                     />
                   </Champ>
                   <div className="space-y-1.5">
@@ -617,70 +680,120 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
                   </p>
                 )}
                 {colisAffiches.map((x, j) => {
+                  const groupe = groupeDe(x.codeSuivi);
+                  const principal = groupe.principal.codeSuivi;
+                  const estRegroupe = principal !== x.codeSuivi;
+                  const autres = groupe.codes.filter((code) => code !== x.codeSuivi);
                   const estimation =
                     transitaire?.devise === v.deviseTransitaire
                       ? estimerFraisTransitaire(transitaire, x.poidsKg, null)
                       : null;
+                  const info = calcul.repartitionTransitaire.colis[x.codeSuivi];
                   const erreurColis = (champ: string) => erreurs[`colis.${j}.${champ}`];
+                  // Colis avec lesquels il peut être facturé : ceux qui portent leurs propres frais
+                  const cibles = groupes.map((g) => g.principal.codeSuivi).filter((code) => code !== x.codeSuivi);
                   return (
                     <div key={x.codeSuivi} className="space-y-3 rounded-lg border p-3">
-                      <div>
-                        <p className="font-mono text-sm font-medium">{x.codeSuivi}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {articlesRemplis
-                            .filter((a) => codeArticle(a) === x.codeSuivi)
-                            .map((a) => a.nom.trim() || "Article sans nom")
-                            .join(", ")}
-                        </p>
-                      </div>
-                      <div className="grid gap-3 sm:grid-cols-3">
-                        <Champ label="Poids (kg)" htmlFor={`c-poids-${j}`} erreur={erreurColis("poidsKg")}>
-                          <Input
-                            id={`c-poids-${j}`}
-                            inputMode="decimal"
-                            value={x.poidsKg}
-                            onChange={(e) => majColis(x.codeSuivi, "poidsKg", e.target.value)}
-                          />
-                        </Champ>
-                        <Champ
-                          label={`Frais estimés (${v.deviseTransitaire})`}
-                          htmlFor={`c-estime-${j}`}
-                          erreur={erreurColis("fraisEstime")}
-                          aide={estimation ? `Tarif : ${formatDevise(estimation, v.deviseTransitaire)}` : undefined}
-                        >
-                          <div className="flex gap-2">
-                            <Input
-                              id={`c-estime-${j}`}
-                              inputMode="decimal"
-                              value={x.fraisEstime}
-                              onChange={(e) => majColis(x.codeSuivi, "fraisEstime", e.target.value)}
-                            />
-                            {estimation && (
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="icon"
-                                aria-label="Utiliser l'estimation du tarif"
-                                onClick={() => majColis(x.codeSuivi, "fraisEstime", estimation.toFixed(2))}
-                              >
-                                <Calculator />
-                              </Button>
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-mono text-sm font-medium">
+                            {x.codeSuivi}
+                            {!estRegroupe && autres.length > 0 && (
+                              <span className="font-sans font-normal text-muted-foreground"> + {autres.join(", ")}</span>
                             )}
-                          </div>
-                        </Champ>
-                        <Champ
-                          label={`Frais réels (${v.deviseTransitaire})`}
-                          htmlFor={`c-reel-${j}`}
-                          erreur={erreurColis("fraisReel")}
-                        >
-                          <Input
-                            id={`c-reel-${j}`}
-                            inputMode="decimal"
-                            value={x.fraisReel}
-                            onChange={(e) => majColis(x.codeSuivi, "fraisReel", e.target.value)}
-                          />
-                        </Champ>
+                          </p>
+                          <p className="text-xs text-muted-foreground">
+                            {articlesDesCodes(estRegroupe ? [x.codeSuivi] : groupe.codes)
+                              .map((a) => a.nom.trim() || "Article sans nom")
+                              .join(", ")}
+                          </p>
+                        </div>
+                        {colisAffiches.length > 1 && (
+                          <Champ label="Frais" erreur={erreurColis("regroupeAvec")} className="w-full sm:w-56">
+                            <Select
+                              value={estRegroupe ? principal : FRAIS_PROPRES}
+                              onValueChange={(c) => regrouper(x.codeSuivi, c === FRAIS_PROPRES ? "" : c)}
+                            >
+                              <SelectTrigger className="w-full">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value={FRAIS_PROPRES}>Frais propres</SelectItem>
+                                {cibles.map((code) => (
+                                  <SelectItem key={code} value={code}>
+                                    Avec <span className="font-mono">{code}</span>
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </Champ>
+                        )}
                       </div>
+                      {estRegroupe ? (
+                        <p className="text-sm text-muted-foreground">
+                          Facturé avec le colis <span className="font-mono">{principal}</span> : ses articles partagent
+                          ses frais.
+                        </p>
+                      ) : (
+                        <>
+                          <div className="grid gap-3 sm:grid-cols-3">
+                            <Champ label="Poids (kg)" htmlFor={`c-poids-${j}`} erreur={erreurColis("poidsKg")}>
+                              <Input
+                                id={`c-poids-${j}`}
+                                inputMode="decimal"
+                                value={x.poidsKg}
+                                onChange={(e) => majColis(x.codeSuivi, "poidsKg", e.target.value)}
+                              />
+                            </Champ>
+                            <Champ
+                              label={`Frais estimés (${v.deviseTransitaire})`}
+                              htmlFor={`c-estime-${j}`}
+                              erreur={erreurColis("fraisEstime")}
+                              aide={
+                                estimation
+                                  ? `Tarif : ${formatDevise(estimation, v.deviseTransitaire)}`
+                                  : aideFraisArticles(info?.fraisArticles ?? null)
+                              }
+                            >
+                              <div className="flex gap-2">
+                                <Input
+                                  id={`c-estime-${j}`}
+                                  inputMode="decimal"
+                                  placeholder={info?.fraisArticles?.toFixed(2)}
+                                  value={x.fraisEstime}
+                                  onChange={(e) => majColis(x.codeSuivi, "fraisEstime", e.target.value)}
+                                />
+                                {estimation && (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon"
+                                    aria-label="Utiliser l'estimation du tarif"
+                                    onClick={() => majColis(x.codeSuivi, "fraisEstime", estimation.toFixed(2))}
+                                  >
+                                    <Calculator />
+                                  </Button>
+                                )}
+                              </div>
+                            </Champ>
+                            <Champ
+                              label={`Frais réels (${v.deviseTransitaire})`}
+                              htmlFor={`c-reel-${j}`}
+                              erreur={erreurColis("fraisReel")}
+                            >
+                              <Input
+                                id={`c-reel-${j}`}
+                                inputMode="decimal"
+                                value={x.fraisReel}
+                                onChange={(e) => majColis(x.codeSuivi, "fraisReel", e.target.value)}
+                              />
+                            </Champ>
+                          </div>
+                          {info && articlesDesCodes(groupe.codes).length > 1 && (
+                            <p className="text-xs text-muted-foreground">{BASE_LABELS[info.base]}</p>
+                          )}
+                        </>
+                      )}
                     </div>
                   );
                 })}
@@ -707,13 +820,14 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
                       ? transitaire.devise === v.deviseTransitaire
                         ? `D'après le tarif : ${formatDevise(estimationTarif, transitaire.devise)}`
                         : `Tarif en ${transitaire.devise} ≠ devise choisie`
-                      : "Laisser vide si inconnu"
+                      : (aideFraisArticles(calcul.repartitionTransitaire.commande.fraisArticles) ?? "Laisser vide si inconnu")
                   }
                 >
                   <div className="flex gap-2">
                     <Input
                       id="fraisTransitaireEstime"
                       inputMode="decimal"
+                      placeholder={calcul.repartitionTransitaire.commande.fraisArticles?.toFixed(2)}
                       value={v.fraisTransitaireEstime}
                       onChange={(e) => maj("fraisTransitaireEstime", e.target.value)}
                     />
@@ -743,6 +857,11 @@ export function CommandeForm({ options, tauxActuels, initial, aujourdhui }: Prop
                     onChange={(e) => maj("fraisTransitaireReel", e.target.value)}
                   />
                 </Champ>
+                {articlesRemplis.length > 1 && (
+                  <p className="text-xs text-muted-foreground sm:col-span-2">
+                    {BASE_LABELS[calcul.repartitionTransitaire.commande.base]}
+                  </p>
+                )}
               </>
             )}
             {initial && (

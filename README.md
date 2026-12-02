@@ -25,13 +25,18 @@ accessible depuis toutes les pages.
 
 - **Sous-total CNY** = articles + frais application + livraison en Chine
 - **Sous-total MGA** = sous-total CNY × taux CNY→MGA **figé** au moment de la commande
-- **Frais transitaire MGA** = frais réels s'ils sont saisis, sinon estimés, convertis si la devise n'est pas le MGA
-  (taux enregistré sur la commande ; à défaut, taux de la commande pour le CNY ou taux du jour pour l'USD)
+- **Frais transitaire** : un montant pour toute la commande, ou un par colis (code de suivi). Un colis peut être
+  « regroupé avec » un autre de la commande : le transitaire les facture ensemble, ses articles partagent ses frais
+- **Frais transitaire MGA** = frais réels s'ils sont saisis, sinon estimés, sinon la somme des frais transitaire
+  des articles (si chacun en a un), convertis si la devise n'est pas le MGA (taux enregistré sur la commande ;
+  à défaut, taux de la commande pour le CNY ou taux du jour pour l'USD)
 - **Coût total MGA** = sous-total MGA + frais transitaire MGA
 - Le total est affiché **« Définitif »** (frais réels saisis), **« Estimé »** (frais estimés) ou
   **« Estimé · sans transitaire »** (frais inconnus, non inclus)
-- **Coût de revient par article** : les frais (application, livraison, transitaire) sont répartis au
-  prorata de la valeur de chaque article
+- **Coût de revient par article** : les frais d'application et de livraison sont répartis au prorata de la
+  valeur de chaque article ; les frais transitaire (de la commande, ou de chaque colis entre ses articles)
+  selon le frais transitaire de chaque article (montant pour toute la ligne) s'ils en ont tous un, sinon au
+  prorata de la valeur
 - **Prix de vente par article** (client ou à vendre) = prix en 元 × taux de vente + sa part des frais au prix
   coûtant, relevé si besoin pour rapporter au moins le gain minimum par unité. Taux de vente et gain minimum
   sont figés sur l'article (vides : valeurs par défaut des paramètres) ; un article « pour moi » n'a pas de prix de vente

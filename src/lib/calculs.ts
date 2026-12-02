@@ -43,16 +43,78 @@ export function montantArticlesCny(articles: ArticleCalcul[]): Decimal {
 
 export type BaseRepartitionColis = "POIDS" | "ESTIME" | "EGAL";
 
+/** Base de répartition d'un frais entre des articles */
+export type BaseRepartition = "FRAIS_ARTICLES" | "VALEUR" | "QUANTITE";
+
+export type ArticleRepartition = ArticleCalcul & { fraisTransitaire?: DecimalLike; statut?: string };
+
 /**
- * Part d'un groupe d'articles dans les frais répartis entre `tous`, selon la règle de calculerCommande :
- * au prorata de la valeur, ou de la quantité si la valeur est nulle.
+ * Frais transitaire des articles (montant de la ligne, toutes quantités), si chaque article non annulé en a
+ * un et que leur somme est positive ; un article annulé ne voyage pas et n'en a pas. Sinon null.
  */
-export function partDesArticles(tous: ArticleCalcul[], groupe: ArticleCalcul[]): Decimal {
-  const baseValeur = montantArticlesCny(tous);
-  if (baseValeur.gt(0)) return montantArticlesCny(groupe).div(baseValeur);
-  const quantite = (liste: ArticleCalcul[]) => liste.reduce((acc, a) => acc.add(dec0(a.quantite)), new Decimal(0));
-  const baseQuantite = quantite(tous);
-  return baseQuantite.gt(0) ? quantite(groupe).div(baseQuantite) : new Decimal(0);
+export function fraisTransitaireArticles(
+  articles: ArticleRepartition[],
+): { parArticle: Decimal[]; total: Decimal } | null {
+  const actifs = articles.filter((a) => a.statut !== "ANNULEE");
+  if (actifs.length === 0 || !actifs.every((a) => dec(a.fraisTransitaire) !== null)) return null;
+  const parArticle = articles.map((a) =>
+    a.statut === "ANNULEE" ? new Decimal(0) : dec0(a.fraisTransitaire),
+  );
+  const total = parArticle.reduce((acc, f) => acc.add(f), new Decimal(0));
+  return total.gt(0) ? { parArticle, total } : null;
+}
+
+/**
+ * Coefficients de répartition d'un frais entre des articles. `transitaire` : selon le frais transitaire de
+ * chaque article s'ils en ont tous un (voir fraisTransitaireArticles). Sinon au prorata de la valeur de
+ * la ligne, ou de la quantité si la valeur est nulle.
+ */
+export function coefsRepartition(
+  articles: ArticleRepartition[],
+  transitaire = false,
+): { coefs: Decimal[]; base: BaseRepartition } {
+  const frais = transitaire ? fraisTransitaireArticles(articles) : null;
+  if (frais) return { coefs: frais.parArticle, base: "FRAIS_ARTICLES" };
+  const valeurs = articles.map(totalLigneCny);
+  if (valeurs.some((v) => v.gt(0))) return { coefs: valeurs, base: "VALEUR" };
+  return { coefs: articles.map((a) => dec0(a.quantite)), base: "QUANTITE" };
+}
+
+/**
+ * Part d'un groupe d'articles (pris dans `tous`) dans un frais réparti entre `tous`, selon la règle de
+ * calculerCommande (voir coefsRepartition ; `transitaire` pour les frais transitaire).
+ */
+export function partDesArticles<T extends ArticleRepartition>(tous: T[], groupe: T[], transitaire = false): Decimal {
+  const { coefs } = coefsRepartition(tous, transitaire);
+  const somme = coefs.reduce((acc, c) => acc.add(c), new Decimal(0));
+  if (!somme.gt(0)) return new Decimal(0);
+  const dans = new Set(groupe);
+  return coefs.reduce((acc, c, i) => (dans.has(tous[i]) ? acc.add(c) : acc), new Decimal(0)).div(somme);
+}
+
+export type ColisRegroupable = { codeSuivi: string; regroupeAvec?: string | null };
+
+/**
+ * Colis qui portent des frais, avec les codes qu'ils couvrent. Un colis « regroupé avec » un autre n'a pas
+ * de frais à lui : ses articles partagent ceux de l'autre. Un regroupement invalide (colis absent, soi-même,
+ * ou colis lui-même regroupé) est ignoré : le colis garde ses propres frais.
+ */
+export function groupesColis<T extends ColisRegroupable>(colis: T[]): { principal: T; codes: string[] }[] {
+  const parCode = new Map(colis.map((x) => [x.codeSuivi, x]));
+  const cible = (x: T) => {
+    const t = x.regroupeAvec ? parCode.get(x.regroupeAvec) : undefined;
+    return t && t !== x ? t : undefined;
+  };
+  const principalDe = (x: T) => {
+    const t = cible(x);
+    return t && !cible(t) ? t : undefined;
+  };
+  return colis
+    .filter((x) => !principalDe(x))
+    .map((principal) => ({
+      principal,
+      codes: [principal.codeSuivi, ...colis.filter((x) => principalDe(x) === principal).map((x) => x.codeSuivi)],
+    }));
 }
 
 /**
@@ -127,7 +189,7 @@ export function reglagesVenteArticle(
 export type StatutTotal = "DEFINITIF" | "ESTIME" | "INCOMPLET";
 
 /** Frais d'un colis, dans la devise transitaire de la commande */
-export type ColisCalcul = { codeSuivi: string; fraisEstime: DecimalLike; fraisReel: DecimalLike };
+export type ColisCalcul = ColisRegroupable & { fraisEstime: DecimalLike; fraisReel: DecimalLike };
 
 export type CommandeCalculInput = {
   montantArticlesCny: DecimalLike;
@@ -147,6 +209,8 @@ export type CommandeCalculInput = {
     /** Normalisé (voir normaliserCodeSuivi) : rattache l'article à son colis */
     codeSuivi?: string | null;
     statut?: string;
+    /** Frais transitaire de la ligne (toutes quantités), dans la devise transitaire de la commande */
+    fraisTransitaire?: DecimalLike;
     destination?: DestinationCode;
     tauxVenteCnyMga?: DecimalLike;
     gainMinimumMga?: DecimalLike;
@@ -197,12 +261,23 @@ export type CommandeCalcul = {
   statutTotal: StatutTotal;
   coutsArticles: CoutArticle[];
   ventes: TotauxVente;
+  /** Frais transitaire de la commande (mode COMMANDE) et de chaque colis principal (mode COLIS) */
+  repartitionTransitaire: { commande: InfoTransitaire; colis: Record<string, InfoTransitaire> };
+};
+
+export type InfoTransitaire = {
+  /** Répartition entre les articles */
+  base: BaseRepartition;
+  /** Somme des frais transitaire des articles (devise transitaire), si chacun en a un */
+  fraisArticles: Decimal | null;
 };
 
 /**
  * Calcule sous-totaux, frais transitaire convertis, total et coût de revient par article.
  * Frais d'application et de livraison : répartis entre tous les articles au prorata de leur valeur.
- * Frais transitaire : de même en mode COMMANDE ; en mode COLIS, ceux de chaque colis entre ses articles.
+ * Frais transitaire : entre tous les articles en mode COMMANDE ; en mode COLIS, ceux de chaque colis (ou
+ * groupe de colis regroupés) entre ses articles. Montant retenu : réel, sinon estimé, sinon la somme des frais
+ * transitaire des articles ; réparti selon les frais de chaque article s'ils en ont tous un.
  * @param tauxActuels taux du jour, utilisés en secours si la commande n'a pas de taux transitaire enregistré
  */
 export function calculerCommande(
@@ -219,28 +294,41 @@ export function calculerCommande(
 
   const articles = c.articles ?? [];
   const parColis = c.modeFraisTransitaire === "COLIS";
-  const colis = parColis ? (c.colis ?? []) : [];
-  // Montant retenu de chaque colis : réel, sinon estimé
-  const fraisColis = colis.map((x) => dec(x.fraisReel) ?? dec(x.fraisEstime));
+  const tous = articles.map((_, i) => i);
+  // Un frais par colis principal, couvrant les codes des colis regroupés avec lui. Colis sans article
+  // (code modifié entre-temps) : ses frais restent comptés, sur tous les articles
+  const groupes = (parColis ? groupesColis(c.colis ?? []) : []).map((g) => {
+    const indices = tous.filter((i) => g.codes.includes(articles[i].codeSuivi ?? ""));
+    return { ...g, indices: indices.length > 0 ? indices : tous, aDesArticles: indices.length > 0 };
+  });
+  const fraisArticlesDe = (indices: number[]) => fraisTransitaireArticles(indices.map((i) => articles[i]))?.total ?? null;
+  // Montant retenu : réel, sinon estimé, sinon d'après les frais transitaire des articles
+  const retenu = (reel: DecimalLike, estime: DecimalLike, fraisArticles: Decimal | null) => ({
+    montant: dec(reel) ?? dec(estime) ?? fraisArticles,
+    reel: !!dec(reel),
+  });
+  const fraisArticlesCommande = parColis ? null : fraisArticlesDe(tous);
+  const fraisGroupes = groupes.map((g) =>
+    retenu(g.principal.fraisReel, g.principal.fraisEstime, g.aDesArticles ? fraisArticlesDe(g.indices) : null),
+  );
 
   let fraisTransitaireDevise: Decimal | null;
   let statutTotal: StatutTotal;
   if (parColis) {
-    const connus = fraisColis.filter((f): f is Decimal => f !== null);
+    const connus = fraisGroupes.flatMap((f) => (f.montant ? [f.montant] : []));
     fraisTransitaireDevise = connus.length > 0 ? connus.reduce((acc, f) => acc.add(f), new Decimal(0)) : null;
     // Un article (non annulé) sans code de suivi n'est encore dans aucun colis : ses frais manquent
     const articleHorsColis = articles.some((a) => a.statut !== "ANNULEE" && !a.codeSuivi);
     statutTotal =
-      colis.length === 0 || connus.length < colis.length || articleHorsColis
+      groupes.length === 0 || connus.length < groupes.length || articleHorsColis
         ? "INCOMPLET"
-        : colis.every((x) => dec(x.fraisReel))
+        : fraisGroupes.every((f) => f.reel)
           ? "DEFINITIF"
           : "ESTIME";
   } else {
-    const reel = dec(c.fraisTransitaireReel);
-    const estime = dec(c.fraisTransitaireEstime);
-    fraisTransitaireDevise = reel ?? estime;
-    statutTotal = reel ? "DEFINITIF" : estime ? "ESTIME" : "INCOMPLET";
+    const f = retenu(c.fraisTransitaireReel, c.fraisTransitaireEstime, fraisArticlesCommande);
+    fraisTransitaireDevise = f.montant;
+    statutTotal = f.reel ? "DEFINITIF" : f.montant ? "ESTIME" : "INCOMPLET";
   }
 
   let tauxTransitaireUtilise: Decimal | null = null;
@@ -258,32 +346,34 @@ export function calculerCommande(
 
   const coutTotalMga = sousTotalMga.add(fraisTransitaireMga ?? 0);
 
-  // Répartition d'un montant entre des articles, proportionnelle à la valeur de chaque ligne
-  // (ou à la quantité si valeur nulle)
+  // Répartition d'un montant entre des articles (voir coefsRepartition) ; renvoie la base utilisée
   const fraisRepartisParArticle = articles.map(() => new Decimal(0));
-  const repartir = (montantMga: Decimal, indices: number[]) => {
-    const baseValeur = montantArticlesCny(indices.map((i) => articles[i]));
-    const baseQuantite = indices.reduce((acc, i) => acc.add(dec0(articles[i].quantite)), new Decimal(0));
-    for (const i of indices) {
-      let part = new Decimal(0);
-      if (baseValeur.gt(0)) part = totalLigneCny(articles[i]).div(baseValeur);
-      else if (baseQuantite.gt(0)) part = dec0(articles[i].quantite).div(baseQuantite);
-      fraisRepartisParArticle[i] = fraisRepartisParArticle[i].add(montantMga.mul(part));
+  const repartir = (montantMga: Decimal | null, indices: number[], transitaire: boolean) => {
+    const { coefs, base } = coefsRepartition(
+      indices.map((i) => articles[i]),
+      transitaire,
+    );
+    const somme = coefs.reduce((acc, x) => acc.add(x), new Decimal(0));
+    if (montantMga && somme.gt(0)) {
+      indices.forEach((i, k) => {
+        fraisRepartisParArticle[i] = fraisRepartisParArticle[i].add(montantMga.mul(coefs[k]).div(somme));
+      });
     }
+    return base;
   };
-  const tous = articles.map((_, i) => i);
-  repartir(
-    fraisApp.add(fraisLivraison).mul(tauxCny).add(parColis ? 0 : (fraisTransitaireMga ?? 0)),
-    tous,
-  );
-  if (tauxTransitaireUtilise) {
-    colis.forEach((x, j) => {
-      if (!fraisColis[j]) return;
-      const duColis = tous.filter((i) => articles[i].codeSuivi === x.codeSuivi);
-      // Colis sans article (code modifié entre-temps) : ses frais restent comptés, sur tous les articles
-      repartir(fraisColis[j].mul(tauxTransitaireUtilise), duColis.length > 0 ? duColis : tous);
-    });
-  }
+  repartir(fraisApp.add(fraisLivraison).mul(tauxCny), tous, false);
+  const repartitionTransitaire: CommandeCalcul["repartitionTransitaire"] = {
+    commande: { base: repartir(parColis ? null : fraisTransitaireMga, tous, true), fraisArticles: fraisArticlesCommande },
+    colis: {},
+  };
+  groupes.forEach((g, j) => {
+    const montant = fraisGroupes[j].montant;
+    const frais = montant && tauxTransitaireUtilise ? montant.mul(tauxTransitaireUtilise) : null;
+    repartitionTransitaire.colis[g.principal.codeSuivi] = {
+      base: repartir(frais, g.indices, true),
+      fraisArticles: g.aDesArticles ? fraisArticlesDe(g.indices) : null,
+    };
+  });
 
   const coutsArticles: CoutArticle[] = articles.map((a, i) => {
     const quantite = dec0(a.quantite);
@@ -337,5 +427,6 @@ export function calculerCommande(
     statutTotal,
     coutsArticles,
     ventes,
+    repartitionTransitaire,
   };
 }

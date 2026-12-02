@@ -13,6 +13,8 @@ import {
   dec,
   type DecimalLike,
   montantArticlesCny,
+  fraisTransitaireArticles,
+  groupesColis,
   partDesArticles,
   reglagesVenteArticle,
   repartirFraisColis,
@@ -134,6 +136,7 @@ export async function enregistrerCommande(
     quantite: a.quantite,
     prixUnitaireCny: a.prixUnitaireCny,
     codeSuivi: a.codeSuivi ?? null,
+    fraisTransitaire: a.fraisTransitaire ?? null,
     destination: a.destination,
     clientId: a.destination === "CLIENT" ? a.clientId ?? null : null,
     // Taux de vente et gain minimum figés sur l'article
@@ -142,7 +145,23 @@ export async function enregistrerCommande(
 
   // Un colis par code de suivi des articles : les frais d'un code qui n'est plus utilisé sont supprimés
   const codes = new Set(articles.flatMap((a) => (a.codeSuivi ? [a.codeSuivi] : [])));
-  const colisData = [...new Map(colis.filter((x) => codes.has(x.codeSuivi)).map((x) => [x.codeSuivi, x])).values()];
+  const colisData = [...new Map(colis.filter((x) => codes.has(x.codeSuivi)).map((x) => [x.codeSuivi, x])).values()].map(
+    // Un colis regroupé n'a pas de frais à lui : ceux qu'il avait ne sont plus comptés
+    (x) => (x.regroupeAvec ? { ...x, poidsKg: null, fraisEstime: null, fraisReel: null } : x),
+  );
+  if (champs.modeFraisTransitaire === "COLIS") {
+    const erreurs: Record<string, string> = {};
+    colis.forEach((x, j) => {
+      if (!x.regroupeAvec || !codes.has(x.codeSuivi)) return;
+      const cible = colisData.find((y) => y.codeSuivi === x.regroupeAvec);
+      if (x.regroupeAvec === x.codeSuivi) erreurs[`colis.${j}.regroupeAvec`] = "Choisissez un autre colis";
+      else if (!cible) erreurs[`colis.${j}.regroupeAvec`] = `Aucun article ne porte le code ${x.regroupeAvec}`;
+      else if (cible.regroupeAvec) {
+        erreurs[`colis.${j}.regroupeAvec`] = `Le colis ${cible.codeSuivi} est lui-même regroupé avec ${cible.regroupeAvec}`;
+      }
+    });
+    if (Object.keys(erreurs).length > 0) return { ok: false, erreurs };
+  }
 
   let commandeId: string;
   try {
@@ -294,6 +313,7 @@ export async function marquerRecuperee(
 /**
  * Un ou plusieurs colis arrivés ensemble (mode COLIS) : le total payé au transitaire est réparti entre
  * eux (voir repartirFraisColis), leurs articles passent « Récupérée » ; le statut de la commande est recalculé.
+ * Chaque colis est un colis principal : les colis regroupés avec lui sont récupérés avec lui.
  */
 export async function marquerColisRecupere(
   input: z.input<typeof recuperationColisSchema>,
@@ -306,34 +326,42 @@ export async function marquerColisRecupere(
     where: { id: d.commandeId },
     select: {
       deviseTransitaire: true,
-      colis: {
-        where: { id: { in: d.colis.map((x) => x.id) } },
-        select: { id: true, codeSuivi: true, poidsKg: true, fraisEstime: true },
-      },
+      colis: { select: { id: true, codeSuivi: true, regroupeAvec: true, poidsKg: true, fraisEstime: true } },
+      articles: { select: { codeSuivi: true, quantite: true, prixUnitaireCny: true, statut: true, fraisTransitaire: true } },
     },
   });
-  if (!commande || commande.colis.length !== d.colis.length) {
-    return { ok: false, erreur: "Un colis n'existe plus. Rechargez la page." };
+  const groupes = commande ? groupesColis(commande.colis) : [];
+  const groupesChoisis = d.colis.map((saisi) => groupes.find((g) => g.principal.id === saisi.id));
+  if (!commande || groupesChoisis.some((g) => !g)) {
+    return { ok: false, erreur: "Un colis n'existe plus ou a été regroupé. Rechargez la page." };
   }
   if (commande.deviseTransitaire === "USD" && !d.tauxDeviseTransitaireMga) {
     return { ok: false, erreurs: { tauxDeviseTransitaireMga: "Indiquez le taux USD → MGA appliqué" } };
   }
 
-  // Dans l'ordre saisi, avec le poids tel que saisi (pré-rempli) : la répartition est celle de l'aperçu
-  const colis = d.colis.map((saisi) => ({
-    ...commande.colis.find((c) => c.id === saisi.id)!,
-    poidsKg: saisi.poidsKg,
-  }));
-  const codes = colis.map((x) => x.codeSuivi);
+  // Dans l'ordre saisi, avec le poids tel que saisi (pré-rempli) et, à défaut de frais estimés, ceux
+  // d'après les articles : la répartition est celle de l'aperçu
+  const colis = d.colis.map((saisi, i) => {
+    const { principal, codes } = groupesChoisis[i]!;
+    const articles = commande.articles.filter((a) => a.codeSuivi && codes.includes(a.codeSuivi));
+    return {
+      ...principal,
+      poidsKg: saisi.poidsKg,
+      fraisEstime: principal.fraisEstime ?? (articles.length > 0 ? fraisTransitaireArticles(articles)?.total : null),
+      codes,
+    };
+  });
+  const libelles = colis.map((x) => x.codes.join(" + "));
+  const codes = colis.flatMap((x) => x.codes);
 
   // Un colis récupéré entre-temps (autre onglet) garde ses frais réels
   const aRecuperer = await prisma.article.findMany({
     where: { commandeId: d.commandeId, codeSuivi: { in: codes }, statut: { notIn: ["RECUPEREE", "ANNULEE"] } },
     select: { codeSuivi: true },
   });
-  const dejaRecupere = codes.find((code) => !aRecuperer.some((a) => a.codeSuivi === code));
-  if (dejaRecupere) {
-    return { ok: false, erreur: `Le colis ${dejaRecupere} est déjà récupéré. Rechargez la page.` };
+  const dejaRecupere = colis.findIndex((x) => !aRecuperer.some((a) => a.codeSuivi && x.codes.includes(a.codeSuivi)));
+  if (dejaRecupere >= 0) {
+    return { ok: false, erreur: `Le colis ${libelles[dejaRecupere]} est déjà récupéré. Rechargez la page.` };
   }
   const { parts } = repartirFraisColis(d.fraisReel, colis);
 
@@ -357,9 +385,9 @@ export async function marquerColisRecupere(
     await synchroniserStatutCommande(tx, d.commandeId, {
       date: dateDepuisInput(d.dateRecuperation),
       note:
-        codes.length === 1
-          ? `Colis ${codes[0]} récupéré — frais réels saisis`
-          : `Colis ${codes.join(", ")} récupérés ensemble — ${formatDevise(d.fraisReel, commande.deviseTransitaire)} au total`,
+        colis.length === 1
+          ? `Colis ${libelles[0]} récupéré — frais réels saisis`
+          : `Colis ${libelles.join(", ")} récupérés ensemble — ${formatDevise(d.fraisReel, commande.deviseTransitaire)} au total`,
     });
   });
 
@@ -421,14 +449,16 @@ const champsDeplacement = {
   fraisLivraisonCny: true,
   fraisTransitaireEstime: true,
   fraisTransitaireReel: true,
-  articles: { select: { id: true, nom: true, codeSuivi: true, quantite: true, prixUnitaireCny: true } },
-  colis: { select: { codeSuivi: true, fraisEstime: true, fraisReel: true } },
+  articles: {
+    select: { id: true, nom: true, codeSuivi: true, quantite: true, prixUnitaireCny: true, fraisTransitaire: true, statut: true },
+  },
+  colis: { select: { codeSuivi: true, regroupeAvec: true, fraisEstime: true, fraisReel: true } },
 } satisfies Prisma.CommandeSelect;
 
 /**
  * Déplace des articles vers une autre commande. La part de chaque frais déjà engagé les suit (retirée
  * de la commande d'origine, ajoutée à la cible), selon la règle de répartition de calculerCommande :
- * le total payé ne change pas. Leur colis (un code de suivi) les suit aussi.
+ * le total payé ne change pas. Leur colis (un code de suivi) les suit aussi, avec les colis regroupés avec lui.
  * Refusé quand la cible ne peut pas accueillir ces frais tels quels : autre devise ou autre mode de
  * frais transitaire, frais réels d'un côté et estimés de l'autre, colis partagé ou code déjà présent.
  * Les articles prennent le taux figé de la cible.
@@ -457,10 +487,24 @@ export async function deplacerArticles(
     const memeDevise = source.deviseTransitaire === cible.deviseTransitaire;
     const autreDevise = `la commande cible paie le transitaire en ${cible.deviseTransitaire} et celle-ci en ${source.deviseTransitaire}. Changez la devise de l'une des deux avant de déplacer.`;
 
-    const codes = [...new Set(deplaces.flatMap((a) => (a.codeSuivi ? [a.codeSuivi] : [])))];
+    // Les colis des articles déplacés, avec ceux facturés avec eux
+    const groupes = groupesColis(source.colis);
+    const codes = [
+      ...new Set(
+        deplaces.flatMap((a) => {
+          if (!a.codeSuivi) return [];
+          return groupes.find((g) => g.codes.includes(a.codeSuivi!))?.codes ?? [a.codeSuivi];
+        }),
+      ),
+    ];
     for (const code of codes) {
       const resteDansColis = restants.find((a) => a.codeSuivi === code);
-      if (resteDansColis) return `Le colis ${code} contient aussi « ${resteDansColis.nom} » : sélectionnez-le aussi.`;
+      if (resteDansColis) {
+        const groupe = groupes.find((g) => g.codes.includes(code));
+        return groupe && groupe.codes.length > 1
+          ? `Les colis ${groupe.codes.join(", ")} sont facturés ensemble et contiennent aussi « ${resteDansColis.nom} » : sélectionnez-le aussi.`
+          : `Le colis ${code} contient aussi « ${resteDansColis.nom} » : sélectionnez-le aussi.`;
+      }
       if (cible.articles.some((a) => a.codeSuivi === code) || cible.colis.some((x) => x.codeSuivi === code)) {
         return `Le code de suivi ${code} existe déjà dans la commande cible.`;
       }
@@ -474,10 +518,12 @@ export async function deplacerArticles(
     }
 
     // Part des articles déplacés dans les frais répartis sur toute la commande d'origine
+    // (le transitaire selon les frais de chaque article s'il en a un, comme dans calculerCommande)
     const part = partDesArticles(source.articles, deplaces);
-    const partDe = (montant: DecimalLike) => {
+    const partTransitaire = partDesArticles(source.articles, deplaces, true);
+    const partDe = (montant: DecimalLike, p = part) => {
       const v = dec(montant);
-      return v ? arrondi2(v.mul(part)) : null;
+      return v ? arrondi2(v.mul(p)) : null;
     };
     const transfert = (vers: DecimalLike, montant: Decimal | null, signe: 1 | -1) =>
       montant ? (dec(vers) ?? new Decimal(0)).add(montant.mul(signe)).toFixed(2) : undefined;
@@ -494,8 +540,8 @@ export async function deplacerArticles(
       if (!source.fraisTransitaireReel !== !cible.fraisTransitaireReel) {
         return "Une seule des deux commandes a ses frais transitaire réels : impossible de mélanger frais réels et estimés.";
       }
-      partEstime = partDe(source.fraisTransitaireEstime);
-      partReel = partDe(source.fraisTransitaireReel);
+      partEstime = partDe(source.fraisTransitaireEstime, partTransitaire);
+      partReel = partDe(source.fraisTransitaireReel, partTransitaire);
     }
 
     await tx.article.updateMany({ where: { id: { in: articleIds } }, data: { commandeId: commandeCibleId } });

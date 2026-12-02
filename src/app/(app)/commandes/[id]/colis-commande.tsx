@@ -17,20 +17,35 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useSelection } from "@/hooks/use-selection";
-import { dec, repartirFraisColis, type BaseRepartitionColis, type DeviseCode } from "@/lib/calculs";
+import {
+  dec,
+  repartirFraisColis,
+  type BaseRepartition,
+  type BaseRepartitionColis,
+  type DeviseCode,
+} from "@/lib/calculs";
 import { formatDevise, formatNombre } from "@/lib/format";
 import { marquerColisRecupere } from "../actions";
 
+/** Un colis qui porte des frais, avec les colis que le transitaire facture avec lui */
 export type ColisDto = {
   id: string;
   codeSuivi: string;
+  /** Codes des colis regroupés avec celui-ci : leurs articles partagent ses frais */
+  codesRegroupes: string[];
   poidsKg: string;
+  /** Somme des frais transitaire de ses articles, si chacun en a un : retenue à défaut de frais saisis */
+  fraisArticles: string;
   fraisEstime: string;
   fraisReel: string;
   articles: string[];
   /** Vrai si au moins un de ses articles n'est ni récupéré ni annulé */
   aRecuperer: boolean;
+  /** Répartition de ses frais entre ses articles */
+  base: BaseRepartition | null;
 };
+
+const libelle = (x: ColisDto) => [x.codeSuivi, ...x.codesRegroupes].join(" + ");
 
 type Props = {
   commandeId: string;
@@ -41,6 +56,12 @@ type Props = {
   /** Taux devise → Ar proposé (celui de la commande, sinon du jour) */
   tauxDevise: string;
   aujourdhui: string;
+};
+
+const BASE_ARTICLES_LABELS: Record<BaseRepartition, string> = {
+  FRAIS_ARTICLES: "réparti selon les frais des articles",
+  VALEUR: "réparti au prorata du prix",
+  QUANTITE: "réparti selon la quantité",
 };
 
 const BASE_LABELS: Record<BaseRepartitionColis, string> = {
@@ -65,7 +86,7 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
 
   function ouvrir(liste: ColisDto[]) {
     // Total proposé : la somme des montants connus, si chaque colis en a un
-    const montants = liste.map((x) => dec(x.fraisReel || x.fraisEstime));
+    const montants = liste.map((x) => dec(x.fraisReel || x.fraisEstime || x.fraisArticles));
     const total = montants.every((m) => m !== null) ? montants.reduce((acc, m) => acc.add(m!)).toString() : "";
     setErreurs({});
     setRecup({
@@ -86,7 +107,7 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
         ...champs,
       });
       if (res.ok) {
-        toast.success(liste.length === 1 ? `Colis ${liste[0].codeSuivi} récupéré` : `${liste.length} colis récupérés`);
+        toast.success(liste.length === 1 ? `Colis ${libelle(liste[0])} récupéré` : `${liste.length} colis récupérés`);
         vider();
         setRecup(null);
       } else {
@@ -101,7 +122,7 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
     recup && plusieurs
       ? repartirFraisColis(
           recup.fraisReel,
-          recup.colis.map((x) => ({ poidsKg: x.poidsSaisi, fraisEstime: x.fraisEstime })),
+          recup.colis.map((x) => ({ poidsKg: x.poidsSaisi, fraisEstime: x.fraisEstime || x.fraisArticles })),
         )
       : null;
 
@@ -135,7 +156,7 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
           <div key={x.id} className="flex flex-wrap items-center gap-3 py-3 first:pt-0 last:pb-0">
             {aRecuperer.length > 1 && (
               <Checkbox
-                aria-label={`Sélectionner le colis ${x.codeSuivi}`}
+                aria-label={`Sélectionner le colis ${libelle(x)}`}
                 className={x.aRecuperer ? "" : "invisible"}
                 disabled={!x.aRecuperer}
                 checked={estChoisi(x.id)}
@@ -143,7 +164,15 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
               />
             )}
             <div className="min-w-0 flex-1 space-y-0.5">
-              <p className="font-mono text-sm font-medium">{x.codeSuivi}</p>
+              <p className="font-mono text-sm font-medium">
+                {x.codeSuivi}
+                {x.codesRegroupes.length > 0 && (
+                  <span className="font-sans font-normal text-muted-foreground">
+                    {" "}
+                    + {x.codesRegroupes.join(", ")} (facturés ensemble)
+                  </span>
+                )}
+              </p>
               <p className="text-xs text-muted-foreground">{x.articles.join(", ")}</p>
               <p className="text-sm">
                 {x.fraisReel ? (
@@ -154,10 +183,18 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
                   <>
                     Frais estimés <span className="tabular-nums">{formatDevise(x.fraisEstime, devise)}</span>
                   </>
+                ) : x.fraisArticles ? (
+                  <>
+                    Frais d&apos;après les articles{" "}
+                    <span className="tabular-nums">{formatDevise(x.fraisArticles, devise)}</span>
+                  </>
                 ) : (
                   <span className="text-muted-foreground">Frais inconnus</span>
                 )}
                 {x.poidsKg && <span className="text-muted-foreground"> · {formatNombre(x.poidsKg)} kg</span>}
+                {x.base && x.articles.length > 1 && (
+                  <span className="text-muted-foreground"> · {BASE_ARTICLES_LABELS[x.base]}</span>
+                )}
               </p>
             </div>
             {x.aRecuperer && (
@@ -178,7 +215,7 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
         <DialogContent className="max-h-[90svh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
-              {plusieurs ? `${recup?.colis.length} colis récupérés ensemble` : `Colis ${recup?.colis[0].codeSuivi} récupéré`}
+              {plusieurs ? `${recup?.colis.length} colis récupérés ensemble` : `Colis ${recup && libelle(recup.colis[0])} récupéré`}
             </DialogTitle>
             <DialogDescription>
               {plusieurs
@@ -220,7 +257,7 @@ export function ColisCommande({ commandeId, colis, nbHorsColis, devise, tauxDevi
                 {recup.colis.map((x, i) => (
                   <Champ
                     key={x.id}
-                    label={plusieurs ? <span className="font-mono">{x.codeSuivi}</span> : "Poids (kg)"}
+                    label={plusieurs ? <span className="font-mono">{libelle(x)}</span> : "Poids (kg)"}
                     htmlFor={`colis-poids-${i}`}
                     erreur={erreurs[`colis.${i}.poidsKg`]}
                   >

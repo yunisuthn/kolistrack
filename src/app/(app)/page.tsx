@@ -30,10 +30,10 @@ export default async function TableauDeBord() {
       include: {
         application: { select: { nom: true } },
         articles: {
-          select: { quantite: true, prixUnitaireCny: true, codeSuivi: true, statut: true },
+          select: { quantite: true, prixUnitaireCny: true, codeSuivi: true, statut: true, fraisTransitaire: true },
           orderBy: { id: "asc" },
         },
-        colis: { select: { codeSuivi: true, fraisEstime: true, fraisReel: true } },
+        colis: { select: { codeSuivi: true, regroupeAvec: true, fraisEstime: true, fraisReel: true } },
       },
       orderBy: { dateCommande: "asc" },
     }),

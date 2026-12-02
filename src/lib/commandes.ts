@@ -35,8 +35,11 @@ export type CommandeFormValues = {
   deviseTransitaire: Devise;
   tauxDeviseTransitaireMga: string;
   modeFraisTransitaire: ModeFraisTransitaire;
-  /** Frais par code de suivi (mode COLIS) ; un code sans entrée n'a pas encore de frais */
-  colis: { codeSuivi: string; poidsKg: string; fraisEstime: string; fraisReel: string }[];
+  /**
+   * Frais par code de suivi (mode COLIS) ; un code sans entrée n'a pas encore de frais.
+   * `regroupeAvec` : code du colis dont il partage les frais (vide : frais propres).
+   */
+  colis: { codeSuivi: string; poidsKg: string; fraisEstime: string; fraisReel: string; regroupeAvec: string }[];
   dateRecuperation: string;
   notes: string;
   articles: {
@@ -52,6 +55,8 @@ export type CommandeFormValues = {
     clientId: string;
     tauxVenteCnyMga: string;
     gainMinimumMga: string;
+    /** Frais transitaire de la ligne, toutes quantités (devise transitaire de la commande) */
+    fraisTransitaire: string;
   }[];
 };
 
@@ -79,6 +84,7 @@ export function versFormValues(c: CommandeComplete): CommandeFormValues {
       poidsKg: s(x.poidsKg),
       fraisEstime: s(x.fraisEstime),
       fraisReel: s(x.fraisReel),
+      regroupeAvec: x.regroupeAvec ?? "",
     })),
     dateRecuperation: toInputDate(c.dateRecuperation),
     notes: c.notes ?? "",
@@ -94,6 +100,7 @@ export function versFormValues(c: CommandeComplete): CommandeFormValues {
       clientId: a.clientId ?? "",
       tauxVenteCnyMga: s(a.tauxVenteCnyMga),
       gainMinimumMga: s(a.gainMinimumMga),
+      fraisTransitaire: s(a.fraisTransitaire),
     })),
   };
 }

@@ -58,6 +58,8 @@ export const articleSchema = z
   tauxVenteCnyMga: tauxOptionnel,
   // Gain minimum par unité ; vide : celui des paramètres
   gainMinimumMga: montantOptionnel,
+  // Frais transitaire de la ligne, toutes quantités (devise transitaire de la commande)
+  fraisTransitaire: montantOptionnel,
   })
   .refine((a) => a.destination !== "CLIENT" || !!a.clientId, {
     message: "Choisissez le client",
@@ -72,6 +74,8 @@ export const colisSchema = z.object({
   poidsKg: nombreDecimalOptionnel(3, "Poids invalide (3 décimales max)"),
   fraisEstime: montantOptionnel,
   fraisReel: montantOptionnel,
+  // Code du colis de la commande avec lequel celui-ci est facturé ; vide : frais propres
+  regroupeAvec: codeSuiviOptionnel,
 });
 
 export const commandeSchema = z.object({
