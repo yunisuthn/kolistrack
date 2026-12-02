@@ -129,6 +129,9 @@ model Article {
   tauxVenteCnyMga Decimal? @db.Decimal(14, 6)
   // Gain minimum figé, par unité : le prix de vente est relevé s'il rapporte moins.
   gainMinimumMga  Decimal? @db.Decimal(14, 2)
+  // Frais transitaire de la ligne, toutes quantités (facultatif), dans la devise transitaire de la
+  // commande. Si tous les articles d'un colis en ont un, ses frais en découlent (somme) et sont répartis selon eux
+  fraisTransitaire Decimal? @db.Decimal(14, 2)
 
   @@index([commandeId])
   @@index([nom])
@@ -138,13 +141,16 @@ model Article {
 
 // Frais transitaire d'un colis (mode COLIS), partagés entre les articles qui portent ce code de suivi
 model Colis {
-  id          String   @id @default(cuid())
-  commandeId  String
-  commande    Commande @relation(fields: [commandeId], references: [id], onDelete: Cascade)
-  codeSuivi   String
-  poidsKg     Decimal? @db.Decimal(10, 3)
-  fraisEstime Decimal? @db.Decimal(14, 2)
-  fraisReel   Decimal? @db.Decimal(14, 2)
+  id           String   @id @default(cuid())
+  commandeId   String
+  commande     Commande @relation(fields: [commandeId], references: [id], onDelete: Cascade)
+  codeSuivi    String
+  poidsKg      Decimal? @db.Decimal(10, 3)
+  fraisEstime  Decimal? @db.Decimal(14, 2)
+  fraisReel    Decimal? @db.Decimal(14, 2)
+  // Code d'un autre colis de la commande que le transitaire facture avec celui-ci : ce colis n'a pas
+  // de frais à lui, ses articles partagent ceux de l'autre (un seul niveau de regroupement)
+  regroupeAvec String?
 
   @@unique([commandeId, codeSuivi])
 }

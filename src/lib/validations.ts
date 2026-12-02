@@ -58,6 +58,8 @@ export const articleSchema = z
   tauxVenteCnyMga: tauxOptionnel,
   // Gain minimum par unité ; vide : celui des paramètres
   gainMinimumMga: montantOptionnel,
+  // Frais transitaire de la ligne, toutes quantités (devise transitaire de la commande)
+  fraisTransitaire: montantOptionnel,
   })
   .refine((a) => a.destination !== "CLIENT" || !!a.clientId, {
     message: "Choisissez le client",
@@ -72,6 +74,8 @@ export const colisSchema = z.object({
   poidsKg: nombreDecimalOptionnel(3, "Poids invalide (3 décimales max)"),
   fraisEstime: montantOptionnel,
   fraisReel: montantOptionnel,
+  // Code du colis de la commande avec lequel celui-ci est facturé ; vide : frais propres
+  regroupeAvec: codeSuiviOptionnel,
 });
 
 export const commandeSchema = z.object({
@@ -111,6 +115,12 @@ export const changementStatutArticleSchema = z.object({
   statut: statutSchema,
 });
 
+export const deplacementArticlesSchema = z.object({
+  commandeSourceId: z.string().min(1),
+  commandeCibleId: z.string().min(1, "Choisissez la commande de destination"),
+  articleIds: z.array(z.string().min(1)).min(1, "Sélectionnez au moins un article").max(500),
+});
+
 export const recuperationSchema = z.object({
   commandeId: z.string().min(1),
   // Requis en mode COMMANDE ; en mode COLIS, les frais réels sont ceux de `colis`
@@ -123,11 +133,20 @@ export const recuperationSchema = z.object({
   note: texteOptionnel(1000),
 });
 
+// Un ou plusieurs colis récupérés ensemble : `fraisReel` est le total payé, réparti entre eux
 export const recuperationColisSchema = z.object({
-  colisId: z.string().min(1),
+  commandeId: z.string().min(1),
+  colis: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        poidsKg: nombreDecimalOptionnel(3, "Poids invalide (3 décimales max)"),
+      }),
+    )
+    .min(1, "Sélectionnez au moins un colis")
+    .max(200),
   fraisReel: montant,
   tauxDeviseTransitaireMga: tauxOptionnel,
-  poidsKg: nombreDecimalOptionnel(3, "Poids invalide (3 décimales max)"),
   dateRecuperation: dateJour,
 });
 

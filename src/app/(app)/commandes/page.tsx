@@ -63,10 +63,10 @@ export default async function CommandesPage({ searchParams }: PageProps<"/comman
         application: { select: { nom: true } },
         transitaire: { select: { nom: true } },
         articles: {
-          select: { nom: true, quantite: true, prixUnitaireCny: true, codeSuivi: true, statut: true },
+          select: { nom: true, quantite: true, prixUnitaireCny: true, codeSuivi: true, statut: true, fraisTransitaire: true },
           orderBy: { id: "asc" },
         },
-        colis: { select: { codeSuivi: true, fraisEstime: true, fraisReel: true } },
+        colis: { select: { codeSuivi: true, regroupeAvec: true, fraisEstime: true, fraisReel: true } },
       },
       orderBy: { dateCommande: "desc" },
     }),

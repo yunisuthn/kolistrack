@@ -7,7 +7,7 @@ import { DestinationBadge, StatutBadge, StatutTotalBadge } from "@/components/st
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
-import { calculerCommande } from "@/lib/calculs";
+import { calculerCommande, groupesColis } from "@/lib/calculs";
 import { getCommande } from "@/lib/commandes";
 import {
   formatCNY,
@@ -24,6 +24,7 @@ import { getTauxActuels } from "@/lib/taux";
 import { MODE_FRAIS_LABELS } from "@/lib/modes-frais";
 import { ActionsCommande } from "./actions-commande";
 import { ColisCommande } from "./colis-commande";
+import { BarreSelectionArticles, CaseArticle, SelectionArticles } from "./selection-articles";
 import { StatutArticle } from "./statut-article";
 
 export async function generateMetadata({ params }: PageProps<"/commandes/[id]">): Promise<Metadata> {
@@ -43,7 +44,18 @@ export default async function CommandePage({ params }: PageProps<"/commandes/[id
   const aVendre = c.articles.some((a) => a.destination !== "PERSONNEL");
   const parColis = c.modeFraisTransitaire === "COLIS";
   const articlesActifs = c.articles.filter((a) => a.statut !== "ANNULEE");
-  const poidsColis = c.colis.reduce((acc, x) => (x.poidsKg ? acc.add(x.poidsKg.toString()) : acc), new Decimal(0));
+  // Un frais par colis principal, qui couvre les colis regroupés avec lui
+  // fraisArticles : somme des frais transitaire de ses articles, retenue à défaut de frais saisis
+  const groupes = groupesColis(c.colis).map((g) => ({
+    ...g,
+    libelle: g.codes.join(" + "),
+    fraisArticles: calcul.repartitionTransitaire.colis[g.principal.codeSuivi]?.fraisArticles ?? null,
+  }));
+  const fraisArticlesCommande = calcul.repartitionTransitaire.commande.fraisArticles;
+  const poidsColis = groupes.reduce(
+    (acc, { principal: x }) => (x.poidsKg ? acc.add(x.poidsKg.toString()) : acc),
+    new Decimal(0),
+  );
   const tauxDevise =
     c.tauxDeviseTransitaireMga?.toString() ?? (c.deviseTransitaire === "USD" ? taux?.USD ?? "" : "");
 
@@ -77,11 +89,12 @@ export default async function CommandePage({ params }: PageProps<"/commandes/[id
         aujourdhui={toInputDate(new Date())}
         recuperation={{
           parColis,
-          fraisTransitaireReel: (c.fraisTransitaireReel ?? c.fraisTransitaireEstime)?.toString() ?? "",
-          colis: c.colis.map((x) => ({
+          fraisTransitaireReel:
+            (c.fraisTransitaireReel ?? c.fraisTransitaireEstime ?? fraisArticlesCommande)?.toString() ?? "",
+          colis: groupes.map(({ principal: x, libelle, fraisArticles }) => ({
             id: x.id,
-            codeSuivi: x.codeSuivi,
-            fraisReel: (x.fraisReel ?? x.fraisEstime)?.toString() ?? "",
+            codeSuivi: libelle,
+            fraisReel: (x.fraisReel ?? x.fraisEstime ?? fraisArticles)?.toString() ?? "",
           })),
           deviseTransitaire: c.deviseTransitaire,
           tauxDeviseTransitaireMga: tauxDevise,
@@ -110,18 +123,24 @@ export default async function CommandePage({ params }: PageProps<"/commandes/[id
               />
               <Separator />
               {parColis ? (
-                c.colis.map((x) => (
+                groupes.map(({ principal: x, libelle, fraisArticles }) => (
                   <Ligne
                     key={x.id}
-                    label={`Colis ${x.codeSuivi}${x.fraisReel ? "" : x.fraisEstime ? " (estimé)" : ""}`}
-                    valeur={formatDevise(x.fraisReel ?? x.fraisEstime, c.deviseTransitaire, "inconnus")}
+                    label={`Colis ${libelle}${
+                      x.fraisReel ? "" : x.fraisEstime ? " (estimé)" : fraisArticles ? " (d'après les articles)" : ""
+                    }`}
+                    valeur={formatDevise(x.fraisReel ?? x.fraisEstime ?? fraisArticles, c.deviseTransitaire, "inconnus")}
                   />
                 ))
               ) : (
                 <>
                   <Ligne
-                    label="Frais transitaire estimés"
-                    valeur={formatDevise(c.fraisTransitaireEstime, c.deviseTransitaire, "inconnus")}
+                    label={
+                      !c.fraisTransitaireEstime && fraisArticlesCommande
+                        ? "Frais transitaire (d'après les articles)"
+                        : "Frais transitaire estimés"
+                    }
+                    valeur={formatDevise(c.fraisTransitaireEstime ?? fraisArticlesCommande, c.deviseTransitaire, "inconnus")}
                   />
                   <Ligne
                     label="Frais transitaire réels"
@@ -193,16 +212,20 @@ export default async function CommandePage({ params }: PageProps<"/commandes/[id
 
           {parColis && (
             <ColisCommande
-              colis={c.colis.map((x) => {
-                const articles = c.articles.filter((a) => a.codeSuivi === x.codeSuivi);
+              commandeId={c.id}
+              colis={groupes.map(({ principal: x, codes, fraisArticles }) => {
+                const articles = c.articles.filter((a) => a.codeSuivi && codes.includes(a.codeSuivi));
                 return {
                   id: x.id,
                   codeSuivi: x.codeSuivi,
+                  codesRegroupes: codes.slice(1),
                   poidsKg: x.poidsKg?.toString() ?? "",
+                  fraisArticles: fraisArticles?.toString() ?? "",
                   fraisEstime: x.fraisEstime?.toString() ?? "",
                   fraisReel: x.fraisReel?.toString() ?? "",
                   articles: articles.map((a) => a.nom),
                   aRecuperer: articles.some((a) => a.statut !== "RECUPEREE" && a.statut !== "ANNULEE"),
+                  base: calcul.repartitionTransitaire.colis[x.codeSuivi]?.base ?? null,
                 };
               })}
               nbHorsColis={articlesActifs.filter((a) => !a.codeSuivi).length}
@@ -213,79 +236,92 @@ export default async function CommandePage({ params }: PageProps<"/commandes/[id
           )}
 
           {/* Articles */}
-          <Card>
-            <CardHeader>
-              <CardTitle>Articles ({c.articles.length})</CardTitle>
-            </CardHeader>
-            <CardContent className="divide-y">
-              {c.articles.length === 0 && (
-                <p className="text-sm text-muted-foreground">Aucun article détaillé.</p>
-              )}
-              {c.articles.map((a, i) => {
-                const cout = calcul.coutsArticles[i];
-                return (
-                  <div key={a.id} className="flex gap-3 py-3 first:pt-0 last:pb-0">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="font-medium">{a.nom}</p>
-                        <span className="shrink-0 text-sm tabular-nums">{formatCNY(cout.totalLigneCny)}</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatutArticle articleId={a.id} statut={a.statut} />
-                        <DestinationBadge destination={a.destination} />
-                        {a.client && <span className="text-sm font-medium">{a.client.nom}</span>}
-                        <span className="font-mono text-xs">
-                          {a.codeSuivi ?? <span className="text-muted-foreground">Sans code de suivi</span>}
-                        </span>
-                      </div>
-                      <p className="text-sm text-muted-foreground">
-                        {a.quantite} × {formatCNY(a.prixUnitaireCny)} = {formatMGA(cout.totalLigneMga)}
-                      </p>
-                      <p className="text-sm">
-                        Coût de revient :{" "}
-                        <span className="font-medium tabular-nums">{formatMGA(cout.coutRevientUnitaireMga)}</span>
-                        <span className="text-muted-foreground"> / unité</span>
-                        {a.quantite > 1 && (
-                          <span className="text-muted-foreground"> · {formatMGA(cout.coutRevientLigneMga)} au total</span>
-                        )}
-                      </p>
-                      {cout.prixVenteLigneMga && a.tauxVenteCnyMga && (
+          <SelectionArticles
+            commandeId={c.id}
+            articleIds={c.articles.map((a) => a.id)}
+            tauxCnyMga={c.tauxCnyMga.toString()}
+          >
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center justify-between gap-2">
+                  Articles ({c.articles.length}) <BarreSelectionArticles />
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="divide-y">
+                {c.articles.length === 0 && (
+                  <p className="text-sm text-muted-foreground">Aucun article détaillé.</p>
+                )}
+                {c.articles.map((a, i) => {
+                  const cout = calcul.coutsArticles[i];
+                  return (
+                    <div key={a.id} className="flex gap-3 py-3 first:pt-0 last:pb-0">
+                      <CaseArticle articleId={a.id} nom={a.nom} />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="font-medium">{a.nom}</p>
+                          <span className="shrink-0 text-sm tabular-nums">{formatCNY(cout.totalLigneCny)}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatutArticle articleId={a.id} statut={a.statut} />
+                          <DestinationBadge destination={a.destination} />
+                          {a.client && <span className="text-sm font-medium">{a.client.nom}</span>}
+                          <span className="font-mono text-xs">
+                            {a.codeSuivi ?? <span className="text-muted-foreground">Sans code de suivi</span>}
+                          </span>
+                        </div>
+                        <p className="text-sm text-muted-foreground">
+                          {a.quantite} × {formatCNY(a.prixUnitaireCny)} = {formatMGA(cout.totalLigneMga)}
+                          {a.fraisTransitaire &&
+                            ` · transitaire ${formatDevise(a.fraisTransitaire, c.deviseTransitaire)}`}
+                        </p>
                         <p className="text-sm">
-                          {a.destination === "CLIENT" ? "Prix client" : "Prix de vente"} :{" "}
-                          <span className="font-medium tabular-nums">{formatMGA(cout.prixVenteUnitaireMga)}</span>
+                          Coût de revient :{" "}
+                          <span className="font-medium tabular-nums">{formatMGA(cout.coutRevientUnitaireMga)}</span>
                           <span className="text-muted-foreground"> / unité</span>
                           {a.quantite > 1 && (
-                            <span className="text-muted-foreground"> · {formatMGA(cout.prixVenteLigneMga)} au total</span>
-                          )}
-                          <span className="text-muted-foreground">
-                            {" "}
-                            · à {formatTaux(a.tauxVenteCnyMga)} · gain{" "}
-                          </span>
-                          <span className="text-green-700 tabular-nums dark:text-green-400">
-                            {formatMGA(cout.margeLigneMga)}
-                          </span>
-                          {cout.gainMinimumApplique && a.gainMinimumMga && (
-                            <span className="text-muted-foreground">
-                              {" "}
-                              (minimum {formatMGA(a.gainMinimumMga)} / unité)
-                            </span>
+                            <span className="text-muted-foreground"> · {formatMGA(cout.coutRevientLigneMga)} au total</span>
                           )}
                         </p>
-                      )}
+                        {cout.prixVenteLigneMga && a.tauxVenteCnyMga && (
+                          <p className="text-sm">
+                            {a.destination === "CLIENT" ? "Prix client" : "Prix de vente"} :{" "}
+                            <span className="font-medium tabular-nums">{formatMGA(cout.prixVenteUnitaireMga)}</span>
+                            <span className="text-muted-foreground"> / unité</span>
+                            {a.quantite > 1 && (
+                              <span className="text-muted-foreground"> · {formatMGA(cout.prixVenteLigneMga)} au total</span>
+                            )}
+                            <span className="text-muted-foreground">
+                              {" "}
+                              · à {formatTaux(a.tauxVenteCnyMga)} · gain{" "}
+                            </span>
+                            <span className="text-green-700 tabular-nums dark:text-green-400">
+                              {formatMGA(cout.margeLigneMga)}
+                            </span>
+                            {cout.gainMinimumApplique && a.gainMinimumMga && (
+                              <span className="text-muted-foreground">
+                                {" "}
+                                (minimum {formatMGA(a.gainMinimumMga)} / unité)
+                              </span>
+                            )}
+                          </p>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-              {c.articles.length > 0 && (
-                <p className="pt-3 text-xs text-muted-foreground">
-                  Le statut de la commande suit l&apos;article le moins avancé.{" "}
-                  {parColis
-                    ? "Frais d'application et de livraison répartis au prorata de la valeur de chaque article ; frais de chaque colis répartis entre ses articles."
-                    : "Frais (application, livraison, transitaire) répartis au prorata de la valeur de chaque article."}
-                </p>
-              )}
-            </CardContent>
-          </Card>
+                  );
+                })}
+                {c.articles.length > 0 && (
+                  <p className="pt-3 text-xs text-muted-foreground">
+                    Le statut de la commande suit l&apos;article le moins avancé.{" "}
+                    Frais d&apos;application et de livraison répartis au prorata de la valeur de chaque article ;{" "}
+                    {parColis
+                      ? "frais de chaque colis (ou colis regroupés) répartis entre ses articles"
+                      : "frais transitaire répartis entre tous les articles"}{" "}
+                    selon le frais transitaire de chacun s&apos;ils en ont tous un, sinon au prorata de la valeur.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          </SelectionArticles>
         </div>
 
         <div className="space-y-4">
